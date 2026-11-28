@@ -1,0 +1,544 @@
+// [Blur2PC] Not retail: steering wheels on PC (DirectInput), fed into the Xbox pad device.
+//
+// Retail Blur PC reads only XInput pads, the keyboard and the mouse. A DirectInput wheel (Thrustmaster T300,
+// Moza R9, ...) is read here and merged into C_Pad360 (Pad360.cpp), so every pad binding, menu and option works
+// with it: steering on the left stick, gas and brake on the triggers, wheel buttons and the hat on pad buttons.
+// A pad can still be used at the same time.
+//
+// Settings in BlurRebuilt.ini (system/misc/BlurRebuiltSettings.h), all optional:
+//   wheel=off                     do not use a wheel
+//   wheel_device=T300             part of the wheel's name (default: the first device that says it is a wheel)
+//   wheel_pedals_device=SR-P      part of the pedals' name when they are a separate USB device
+//   wheel_steering=X wheel_gas=Y wheel_brake=RZ   axes: X Y Z RX RY RZ S0 S1
+//   wheel_rotation=900            the wheel's lock-to-lock rotation as set in its own software, in degrees
+//   wheel_steering_lock=360       lock-to-lock rotation that gives full steering in the game
+//   wheel_buttons=A B X Y RB LB Back Start LS RS   pad button for wheel button 1, 2, ... ("-" for none)
+//   wheel_spring=30 wheel_damper=10                centering spring and damper, 0-100 (force feedback wheels)
+//   wheel_log=1                   write wheel.log: every controller found, and axes, buttons and hat as they move
+//
+// Steering: the car physics squares its steering input (racingphysics Car::BeginIntegrate, steer * |steer|), which
+// suits a thumbstick. The wheel's value is given as the square root, so the car's steering follows the wheel's
+// angle. Pedals calibrate themselves: the end of the axis a pedal rests at when first read counts as released.
+
+#ifndef INPUT_WHEELPC_H
+#define INPUT_WHEELPC_H
+
+#if defined(PLATFORM_PC)
+
+#include <input/Pad360.h>
+#include <input/DeviceManagerPC.h>
+#include <system/misc/BlurRebuiltSettings.h>
+#include <math.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <stdarg.h>
+
+namespace Input
+{
+namespace Blur2PCWheel
+{
+	struct State
+	{
+		float	mSteering;								// -1..1, already shaped for the car physics
+		float	mGas;									// 0..1
+		float	mBrake;									// 0..1
+		float	mButtons[ C_Pad360::E_Button_Count ];	// 0 or 1
+	};
+
+	enum E_Axis { E_Axis_X, E_Axis_Y, E_Axis_Z, E_Axis_RX, E_Axis_RY, E_Axis_RZ, E_Axis_S0, E_Axis_S1, E_Axis_Count };
+	static const char* const kAxisNames[ E_Axis_Count ] = { "X", "Y", "Z", "RX", "RY", "RZ", "S0", "S1" };
+	static const int kMaxButtons = 32;
+	static const LONG kRange = 10000;
+
+	inline int ParseAxis( const char* pName, const int fallback )
+	{
+		for ( int i = 0; i < E_Axis_Count; i++ )
+			if ( pName && _stricmp( pName, kAxisNames[ i ] ) == 0 )
+				return i;
+		return fallback;
+	}
+
+	inline int ParsePadButton( const char* pName )
+	{
+		static const struct { const char* mName; int mButton; } kNames[] =
+		{
+			{ "A", C_Pad360::E_Button_A }, { "B", C_Pad360::E_Button_B }, { "X", C_Pad360::E_Button_X }, { "Y", C_Pad360::E_Button_Y },
+			{ "LB", C_Pad360::E_Button_LeftShoulder }, { "RB", C_Pad360::E_Button_RightShoulder },
+			{ "LT", C_Pad360::E_Button_LeftTrigger }, { "RT", C_Pad360::E_Button_RightTrigger },
+			{ "LS", C_Pad360::E_Button_LeftThumb }, { "RS", C_Pad360::E_Button_RightThumb },
+			{ "Back", C_Pad360::E_Button_Back }, { "Start", C_Pad360::E_Button_Start },
+			{ "Up", C_Pad360::E_Button_DPadUp }, { "Down", C_Pad360::E_Button_DPadDown },
+			{ "Left", C_Pad360::E_Button_DPadLeft }, { "Right", C_Pad360::E_Button_DPadRight },
+		};
+		for ( size_t i = 0; i < sizeof( kNames ) / sizeof( kNames[ 0 ] ); i++ )
+			if ( _stricmp( pName, kNames[ i ].mName ) == 0 )
+				return kNames[ i ].mButton;
+		return -1;
+	}
+
+	inline LONG AxisValue( const DIJOYSTATE2& state, const int axis )
+	{
+		switch ( axis )
+		{
+			case E_Axis_X:	return state.lX;
+			case E_Axis_Y:	return state.lY;
+			case E_Axis_Z:	return state.lZ;
+			case E_Axis_RX:	return state.lRx;
+			case E_Axis_RY:	return state.lRy;
+			case E_Axis_RZ:	return state.lRz;
+			case E_Axis_S0:	return state.rglSlider[ 0 ];
+			case E_Axis_S1:	return state.rglSlider[ 1 ];
+			default:		return 0;
+		}
+	}
+
+	// one DirectInput device: the wheel, or separate pedals
+	struct Device
+	{
+		LPDIRECTINPUTDEVICE8	mDevice;
+		LPDIRECTINPUTEFFECT		mSpring;
+		LPDIRECTINPUTEFFECT		mDamper;
+		bool					mAcquired;
+		int						mAcquireFails;
+		DIJOYSTATE2				mState;
+		DIJOYSTATE2				mLogged;
+		char					mName[ MAX_PATH ];
+	};
+
+	class C_Wheel
+	{
+	public:
+		static C_Wheel& Instance()
+		{
+			static C_Wheel s_wheel;
+			return s_wheel;
+		}
+
+		//! Reads the wheel; false when there is none (or wheel=off).
+		bool Read( C_DeviceManagerPC* pManager, State& out )
+		{
+			memset( &out, 0, sizeof( out ) );
+			if ( !m_Settings )
+				ReadSettings();
+			if ( m_Off || !pManager || !pManager->GetDirectInput() )
+				return false;
+
+			if ( !m_Wheel.mDevice )
+			{
+				// a controller search can take a moment, so: once at the start, then only to find a wheel that was
+				// unplugged again (every 5 seconds); a wheel plugged in later needs a restart
+				const DWORD now = GetTickCount();
+				if ( m_LastSearch && ( !m_EverFound || now - m_LastSearch < 5000 ) )
+					return false;
+				m_LastSearch = now ? now : 1;
+				Find( pManager );
+				if ( !m_Wheel.mDevice )
+				{
+					if ( !m_EverFound )
+						LogF( "no wheel found%s", m_WheelName[ 0 ] ? " with that wheel_device name" : " (no controller says it is a wheel: set wheel_device)" );
+					return false;
+				}
+				m_EverFound = true;
+			}
+
+			if ( !Poll( pManager, m_Wheel ) )
+				return false;
+			Device& pedals = m_Pedals.mDevice ? m_Pedals : m_Wheel;
+			if ( &pedals != &m_Wheel && !Poll( pManager, pedals ) )
+				memset( &pedals.mState, 0, sizeof( pedals.mState ) );
+			if ( !m_Wheel.mDevice )
+				return false;	// unplugged while polling
+
+			// steering: the wheel's angle over the in-game lock, then the square root (see the top of this file)
+			float steering = (float)AxisValue( m_Wheel.mState, m_SteeringAxis ) / (float)kRange * m_SteeringScale;
+			steering = steering < -1.0f ? -1.0f : ( steering > 1.0f ? 1.0f : steering );
+			out.mSteering = steering < 0.0f ? -sqrtf( -steering ) : sqrtf( steering );
+
+			out.mGas = Pedal( pedals.mState, m_GasAxis, m_GasRest );
+			out.mBrake = Pedal( pedals.mState, m_BrakeAxis, m_BrakeRest );
+
+			for ( int i = 0; i < kMaxButtons; i++ )
+				if ( m_ButtonMap[ i ] >= 0 && ( m_Wheel.mState.rgbButtons[ i ] & 0x80 ) )
+					out.mButtons[ m_ButtonMap[ i ] ] = 1.0f;
+			const DWORD pov = m_Wheel.mState.rgdwPOV[ 0 ];
+			if ( LOWORD( pov ) != 0xFFFF )
+			{
+				if ( pov >= 31500 || pov <= 4500 )		out.mButtons[ C_Pad360::E_Button_DPadUp ] = 1.0f;
+				if ( pov >= 4500 && pov <= 13500 )		out.mButtons[ C_Pad360::E_Button_DPadRight ] = 1.0f;
+				if ( pov >= 13500 && pov <= 22500 )		out.mButtons[ C_Pad360::E_Button_DPadDown ] = 1.0f;
+				if ( pov >= 22500 && pov <= 31500 )		out.mButtons[ C_Pad360::E_Button_DPadLeft ] = 1.0f;
+			}
+
+			if ( m_Log )
+			{
+				LogChanges( m_Wheel );
+				if ( &pedals != &m_Wheel )
+					LogChanges( pedals );
+			}
+			return true;
+		}
+
+	private:
+		C_Wheel() : m_Settings( false ), m_Off( false ), m_Log( false ), m_EverFound( false ), m_LogLines( 0 ), m_LastSearch( 0 ), m_SteeringScale( 2.5f ),
+			m_SteeringAxis( E_Axis_X ), m_GasAxis( E_Axis_Y ), m_BrakeAxis( E_Axis_RZ ), m_GasRest( 0 ), m_BrakeRest( 0 ), m_Spring( 30 ), m_Damper( 10 )
+		{
+			memset( &m_Wheel, 0, sizeof( m_Wheel ) );
+			memset( &m_Pedals, 0, sizeof( m_Pedals ) );
+			m_WheelName[ 0 ] = m_PedalsName[ 0 ] = '\0';
+			for ( int i = 0; i < kMaxButtons; i++ )
+				m_ButtonMap[ i ] = -1;
+		}
+
+		void ReadSettings()
+		{
+			m_Settings = true;
+			char value[ 256 ];
+			m_Off = Blur2PCSettings::Read( "wheel", value, sizeof( value ) ) && ( _stricmp( value, "off" ) == 0 || strcmp( value, "0" ) == 0 );
+			m_Log = Blur2PCSettings::Read( "wheel_log", value, sizeof( value ) ) && atoi( value ) != 0;
+			if ( Blur2PCSettings::Read( "wheel_device", value, sizeof( value ) ) )
+				strncpy_s( m_WheelName, value, _TRUNCATE );
+			if ( Blur2PCSettings::Read( "wheel_pedals_device", value, sizeof( value ) ) )
+				strncpy_s( m_PedalsName, value, _TRUNCATE );
+			m_SteeringAxis = ParseAxis( Blur2PCSettings::Read( "wheel_steering", value, sizeof( value ) ) ? value : NULL, E_Axis_X );
+			m_GasAxis = ParseAxis( Blur2PCSettings::Read( "wheel_gas", value, sizeof( value ) ) ? value : NULL, E_Axis_Y );
+			m_BrakeAxis = ParseAxis( Blur2PCSettings::Read( "wheel_brake", value, sizeof( value ) ) ? value : NULL, E_Axis_RZ );
+
+			float rotation = Blur2PCSettings::Read( "wheel_rotation", value, sizeof( value ) ) ? (float)atof( value ) : 900.0f;
+			float lock = Blur2PCSettings::Read( "wheel_steering_lock", value, sizeof( value ) ) ? (float)atof( value ) : 360.0f;
+			if ( rotation < 90.0f ) rotation = 900.0f;
+			if ( lock < 30.0f ) lock = 360.0f;
+			m_SteeringScale = rotation / lock;
+
+			if ( Blur2PCSettings::Read( "wheel_spring", value, sizeof( value ) ) )
+				m_Spring = atoi( value );
+			if ( Blur2PCSettings::Read( "wheel_damper", value, sizeof( value ) ) )
+				m_Damper = atoi( value );
+
+			char buttons[ 256 ] = "A B X Y RB LB Back Start LS RS";
+			if ( Blur2PCSettings::Read( "wheel_buttons", value, sizeof( value ) ) )
+				strncpy_s( buttons, value, _TRUNCATE );
+			int index = 0;
+			char* pContext = NULL;
+			for ( char* pWord = strtok_s( buttons, " ,", &pContext ); pWord && index < kMaxButtons; pWord = strtok_s( NULL, " ,", &pContext ) )
+				m_ButtonMap[ index++ ] = ParsePadButton( pWord );
+
+			if ( m_Log )
+			{
+				char path[ MAX_PATH ];
+				Blur2PCSettings::GetFolder( path, MAX_PATH );
+				strcat_s( path, MAX_PATH, "wheel.log" );
+				FILE* pFile = NULL;
+				if ( fopen_s( &pFile, path, "w" ) == 0 && pFile )
+					fclose( pFile );
+				LogF( "steering %s, gas %s, brake %s; wheel rotation %.0f, full steering at %.0f lock to lock",
+					kAxisNames[ m_SteeringAxis ], kAxisNames[ m_GasAxis ], kAxisNames[ m_BrakeAxis ], rotation, lock );
+			}
+		}
+
+		void LogF( const char* fmt, ... )
+		{
+			if ( !m_Log || m_LogLines > 20000 )
+				return;
+			char path[ MAX_PATH ];
+			Blur2PCSettings::GetFolder( path, MAX_PATH );
+			strcat_s( path, MAX_PATH, "wheel.log" );
+			FILE* pFile = NULL;
+			if ( fopen_s( &pFile, path, "a" ) != 0 || !pFile )
+				return;
+			SYSTEMTIME now;
+			GetLocalTime( &now );
+			fprintf( pFile, "%02d:%02d:%02d.%03d ", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds );
+			va_list args;
+			va_start( args, fmt );
+			vfprintf( pFile, fmt, args );
+			va_end( args );
+			fputc( '\n', pFile );
+			fclose( pFile );
+			m_LogLines++;
+		}
+
+		struct FindContext
+		{
+			C_Wheel*		mWheel;
+			_IDirectInput*	mInput;
+			GUID			mWheelGuid;
+			GUID			mPedalsGuid;
+			char			mWheelFound[ MAX_PATH ];
+			char			mPedalsFound[ MAX_PATH ];
+			bool			mHaveWheel;
+			bool			mHavePedals;
+		};
+
+		static bool NameMatches( const char* pName, const char* pPart )
+		{
+			char name[ MAX_PATH ], part[ MAX_PATH ];
+			strncpy_s( name, pName, _TRUNCATE );
+			strncpy_s( part, pPart, _TRUNCATE );
+			_strlwr_s( name );
+			_strlwr_s( part );
+			return strstr( name, part ) != NULL;
+		}
+
+		static BOOL CALLBACK EnumDevice( LPCDIDEVICEINSTANCE pInstance, LPVOID pParam )
+		{
+			FindContext& context = *(FindContext*)pParam;
+			C_Wheel& wheel = *context.mWheel;
+			const BYTE type = GET_DIDEVICE_TYPE( pInstance->dwDevType );
+			wheel.LogF( "controller: \"%s\" type %u%s", pInstance->tszProductName, (unsigned)type, type == DI8DEVTYPE_DRIVING ? " (wheel)" : "" );
+
+			const bool wheelByName = wheel.m_WheelName[ 0 ] && NameMatches( pInstance->tszProductName, wheel.m_WheelName );
+			if ( !context.mHaveWheel && ( wheelByName || ( !wheel.m_WheelName[ 0 ] && type == DI8DEVTYPE_DRIVING ) ) )
+			{
+				context.mWheelGuid = pInstance->guidInstance;
+				strncpy_s( context.mWheelFound, pInstance->tszProductName, _TRUNCATE );
+				context.mHaveWheel = true;
+			}
+			else if ( !context.mHavePedals && wheel.m_PedalsName[ 0 ] && NameMatches( pInstance->tszProductName, wheel.m_PedalsName ) )
+			{
+				context.mPedalsGuid = pInstance->guidInstance;
+				strncpy_s( context.mPedalsFound, pInstance->tszProductName, _TRUNCATE );
+				context.mHavePedals = true;
+			}
+			return DIENUM_CONTINUE;
+		}
+
+		void Find( C_DeviceManagerPC* pManager )
+		{
+			FindContext context;
+			memset( &context, 0, sizeof( context ) );
+			context.mWheel = this;
+			context.mInput = pManager->GetDirectInput();
+			context.mInput->EnumDevices( DI8DEVCLASS_GAMECTRL, EnumDevice, &context, DIEDFL_ATTACHEDONLY );
+			if ( !context.mHaveWheel )
+				return;
+			if ( !Open( pManager, context.mWheelGuid, context.mWheelFound, m_Wheel ) )
+				return;
+			LogF( "using wheel \"%s\"", context.mWheelFound );
+			if ( context.mHavePedals && Open( pManager, context.mPedalsGuid, context.mPedalsFound, m_Pedals ) )
+				LogF( "using pedals \"%s\"", context.mPedalsFound );
+			else if ( m_PedalsName[ 0 ] )
+				LogF( "pedals \"%s\" not found, reading the pedals from the wheel", m_PedalsName );
+		}
+
+		static BOOL CALLBACK SetAxisRange( LPCDIDEVICEOBJECTINSTANCE pObject, LPVOID pParam )
+		{
+			DIPROPRANGE range;
+			range.diph.dwSize = sizeof( DIPROPRANGE );
+			range.diph.dwHeaderSize = sizeof( DIPROPHEADER );
+			range.diph.dwHow = DIPH_BYID;
+			range.diph.dwObj = pObject->dwType;
+			range.lMin = -kRange;
+			range.lMax = kRange;
+			( (LPDIRECTINPUTDEVICE8)pParam )->SetProperty( DIPROP_RANGE, &range.diph );
+			return DIENUM_CONTINUE;
+		}
+
+		bool Open( C_DeviceManagerPC* pManager, const GUID& guid, const char* pName, Device& device )
+		{
+			if ( FAILED( pManager->GetDirectInput()->CreateDevice( guid, &device.mDevice, NULL ) ) || !device.mDevice )
+			{
+				LogF( "could not open \"%s\"", pName );
+				device.mDevice = NULL;
+				return false;
+			}
+			strncpy_s( device.mName, pName, _TRUNCATE );
+			device.mDevice->SetDataFormat( &c_dfDIJoystick2 );
+			// force feedback needs exclusive access; background keeps the centering when another window is in front
+			HWND window = pManager->GetWindowHandle();
+			if ( FAILED( device.mDevice->SetCooperativeLevel( window, DISCL_EXCLUSIVE | DISCL_BACKGROUND ) ) &&
+				FAILED( device.mDevice->SetCooperativeLevel( window, DISCL_EXCLUSIVE | DISCL_FOREGROUND ) ) )
+				device.mDevice->SetCooperativeLevel( window, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND );
+			device.mDevice->EnumObjects( SetAxisRange, device.mDevice, DIDFT_AXIS );
+			return true;
+		}
+
+		void StartCentering( Device& device )
+		{
+			DIDEVCAPS caps;
+			caps.dwSize = sizeof( caps );
+			if ( FAILED( device.mDevice->GetCapabilities( &caps ) ) || !( caps.dwFlags & DIDC_FORCEFEEDBACK ) )
+				return;
+
+			DIPROPDWORD autoCenter;
+			autoCenter.diph.dwSize = sizeof( DIPROPDWORD );
+			autoCenter.diph.dwHeaderSize = sizeof( DIPROPHEADER );
+			autoCenter.diph.dwObj = 0;
+			autoCenter.diph.dwHow = DIPH_DEVICE;
+			autoCenter.dwData = DIPROPAUTOCENTER_OFF;
+			device.mDevice->SetProperty( DIPROP_AUTOCENTER, &autoCenter.diph );
+
+			device.mSpring = CreateCondition( device, GUID_Spring, m_Spring );
+			device.mDamper = CreateCondition( device, GUID_Damper, m_Damper );
+			if ( !device.mSpring && !device.mDamper )
+			{
+				// no condition effects: the device's own centering spring
+				autoCenter.dwData = DIPROPAUTOCENTER_ON;
+				device.mDevice->SetProperty( DIPROP_AUTOCENTER, &autoCenter.diph );
+				LogF( "no spring effect on \"%s\", using its own centering", device.mName );
+			}
+			else
+				LogF( "centering on \"%s\": spring %d%%, damper %d%%", device.mName, m_Spring, m_Damper );
+		}
+
+		LPDIRECTINPUTEFFECT CreateCondition( Device& device, REFGUID effectGuid, int percent )
+		{
+			if ( percent <= 0 )
+				return NULL;
+			const LONG coefficient = ( percent > 100 ? 100 : percent ) * DI_FFNOMINALMAX / 100;
+			DICONDITION condition;
+			memset( &condition, 0, sizeof( condition ) );
+			condition.lPositiveCoefficient = coefficient;
+			condition.lNegativeCoefficient = coefficient;
+			condition.dwPositiveSaturation = DI_FFNOMINALMAX;
+			condition.dwNegativeSaturation = DI_FFNOMINALMAX;
+			DWORD axes[ 1 ] = { DIJOFS_X };
+			LONG direction[ 1 ] = { 0 };
+			DIEFFECT effect;
+			memset( &effect, 0, sizeof( effect ) );
+			effect.dwSize = sizeof( DIEFFECT );
+			effect.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS;
+			effect.dwDuration = INFINITE;
+			effect.dwGain = DI_FFNOMINALMAX;
+			effect.dwTriggerButton = DIEB_NOTRIGGER;
+			effect.cAxes = 1;
+			effect.rgdwAxes = axes;
+			effect.rglDirection = direction;
+			effect.cbTypeSpecificParams = sizeof( DICONDITION );
+			effect.lpvTypeSpecificParams = &condition;
+			LPDIRECTINPUTEFFECT pEffect = NULL;
+			if ( FAILED( device.mDevice->CreateEffect( effectGuid, &effect, &pEffect, NULL ) ) )
+				return NULL;
+			pEffect->Start( 1, 0 );
+			return pEffect;
+		}
+
+		bool Poll( C_DeviceManagerPC* pManager, Device& device )
+		{
+			if ( !device.mAcquired )
+			{
+				if ( FAILED( device.mDevice->Acquire() ) )
+				{
+					// another program may hold the device exclusively: after about two seconds, share it (no centering)
+					if ( ++device.mAcquireFails == 120 )
+					{
+						device.mDevice->SetCooperativeLevel( pManager->GetWindowHandle(), DISCL_NONEXCLUSIVE | DISCL_BACKGROUND );
+						LogF( "\"%s\" is in use by another program; reading it without force feedback", device.mName );
+					}
+					return false;
+				}
+				device.mAcquired = true;
+				if ( &device == &m_Wheel )
+				{
+					if ( !device.mSpring && !device.mDamper )
+						StartCentering( device );
+					else
+					{
+						if ( device.mSpring ) device.mSpring->Start( 1, 0 );
+						if ( device.mDamper ) device.mDamper->Start( 1, 0 );
+					}
+				}
+			}
+			device.mDevice->Poll();
+			const HRESULT result = device.mDevice->GetDeviceState( sizeof( DIJOYSTATE2 ), &device.mState );
+			if ( result == DIERR_INPUTLOST || result == DIERR_NOTACQUIRED )
+			{
+				device.mAcquired = false;
+				return false;
+			}
+			if ( FAILED( result ) )
+			{
+				// unplugged: look for it again later
+				LogF( "lost \"%s\"", device.mName );
+				Close( m_Pedals );
+				Close( m_Wheel );
+				return false;
+			}
+			return true;
+		}
+
+		void Close( Device& device )
+		{
+			if ( device.mSpring ) device.mSpring->Release();
+			if ( device.mDamper ) device.mDamper->Release();
+			if ( device.mDevice )
+			{
+				device.mDevice->Unacquire();
+				device.mDevice->Release();
+			}
+			memset( &device, 0, sizeof( device ) );
+			m_GasRest = m_BrakeRest = 0;
+		}
+
+		// 0 released .. 1 pressed. The end a pedal rests at is taken from its first clear reading.
+		float Pedal( const DIJOYSTATE2& state, const int axis, LONG& rest )
+		{
+			const LONG value = AxisValue( state, axis );
+			if ( rest == 0 )
+			{
+				if ( value > kRange / 2 )
+					rest = kRange;
+				else if ( value < -kRange / 2 )
+					rest = -kRange;
+				else
+					return 0.0f;	// not reported yet, or resting in the middle
+				LogF( "%s pedal rests at %s", &rest == &m_GasRest ? "gas" : "brake", rest > 0 ? "the top" : "the bottom" );
+			}
+			float pressed = (float)( rest > 0 ? rest - value : value - rest ) / (float)( 2 * kRange );
+			if ( pressed < 0.02f )
+				return 0.0f;
+			return pressed > 1.0f ? 1.0f : pressed;
+		}
+
+		void LogChanges( Device& device )
+		{
+			const DIJOYSTATE2& state = device.mState;
+			DIJOYSTATE2& logged = device.mLogged;
+			for ( int axis = 0; axis < E_Axis_Count; axis++ )
+			{
+				const LONG value = AxisValue( state, axis );
+				LONG& last = axis < 6 ? ( &logged.lX )[ axis ] : logged.rglSlider[ axis - 6 ];
+				if ( labs( value - last ) > kRange / 10 )
+				{
+					LogF( "\"%s\" axis %s = %ld", device.mName, kAxisNames[ axis ], value );
+					last = value;
+				}
+			}
+			for ( int i = 0; i < kMaxButtons; i++ )
+				if ( ( state.rgbButtons[ i ] & 0x80 ) != ( logged.rgbButtons[ i ] & 0x80 ) )
+				{
+					LogF( "\"%s\" button %d %s", device.mName, i + 1, ( state.rgbButtons[ i ] & 0x80 ) ? "pressed" : "released" );
+					logged.rgbButtons[ i ] = state.rgbButtons[ i ];
+				}
+			if ( state.rgdwPOV[ 0 ] != logged.rgdwPOV[ 0 ] )
+			{
+				LogF( "\"%s\" hat %s", device.mName, LOWORD( state.rgdwPOV[ 0 ] ) == 0xFFFF ? "centred" : "moved" );
+				logged.rgdwPOV[ 0 ] = state.rgdwPOV[ 0 ];
+			}
+		}
+
+		bool	m_Settings;
+		bool	m_Off;
+		bool	m_Log;
+		bool	m_EverFound;
+		int		m_LogLines;
+		DWORD	m_LastSearch;
+		char	m_WheelName[ 128 ];
+		char	m_PedalsName[ 128 ];
+		float	m_SteeringScale;
+		int		m_SteeringAxis;
+		int		m_GasAxis;
+		int		m_BrakeAxis;
+		LONG	m_GasRest;
+		LONG	m_BrakeRest;
+		int		m_Spring;
+		int		m_Damper;
+		int		m_ButtonMap[ kMaxButtons ];
+		Device	m_Wheel;
+		Device	m_Pedals;
+	};
+}
+}
+
+#endif // PLATFORM_PC
+
+#endif // INPUT_WHEELPC_H
