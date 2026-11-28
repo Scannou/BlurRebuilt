@@ -1,6 +1,7 @@
 #include "stdafx.h"
 
 #include <input\Pad360.h>
+#include <input/WheelPC.h>	// [Blur2PC] steering wheels
 
 namespace Input
 {
@@ -43,6 +44,17 @@ void C_Pad360::Update()
 		m_Connected = false;
 	}
 
+	// [Blur2PC] Not retail: a DirectInput steering wheel counts as this pad (input/WheelPC.h)
+	Blur2PCWheel::State wheel;
+	const bool wheelConnected = m_UserIndex == 0 &&
+		Blur2PCWheel::C_Wheel::Instance().Read(static_cast<C_DeviceManagerPC*>(m_pDeviceManager), wheel);
+	if (wheelConnected)
+	{
+		if (!m_Connected)
+			ZeroMemory(&xInputState, sizeof(XINPUT_STATE));	// the wheel alone
+		m_Connected = true;
+	}
+
 	if(!m_Enabled || !m_Connected)
 	{
 		ResetValues();		
@@ -80,6 +92,21 @@ void C_Pad360::Update()
 
 		ApplyCircularDeadzone(m_AxisValues[E_Axis_LeftStick_X], m_AxisValues[E_Axis_LeftStick_Y], m_StickDeadzone);
 		ApplyCircularDeadzone(m_AxisValues[E_Axis_RightStick_X], m_AxisValues[E_Axis_RightStick_Y], m_StickDeadzone);
+
+		// [Blur2PC] the wheel after the stick deadzone: steering adds to the left stick, pedals and buttons take the
+		// larger of pad and wheel
+		if (wheelConnected)
+		{
+			const F32 steering = m_AxisValues[E_Axis_LeftStick_X] + wheel.mSteering;
+			m_AxisValues[E_Axis_LeftStick_X] = steering < -1.0f ? -1.0f : (steering > 1.0f ? 1.0f : steering);
+			if (wheel.mGas > m_ButtonValues[E_Button_RightTrigger])
+				m_ButtonValues[E_Button_RightTrigger] = wheel.mGas;
+			if (wheel.mBrake > m_ButtonValues[E_Button_LeftTrigger])
+				m_ButtonValues[E_Button_LeftTrigger] = wheel.mBrake;
+			for (S32 i = 0; i < E_Button_Count; i++)
+				if (wheel.mButtons[i] > m_ButtonValues[i])
+					m_ButtonValues[i] = wheel.mButtons[i];
+		}
 	}
 
 	UpdateRumble();

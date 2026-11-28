@@ -92,9 +92,21 @@ Blur Rebuilt's own settings are in `%APPDATA%\Bizarre Creations\Blur\BlurRebuilt
 | `race_events_udp=lights.local:5555` | Also send every race event as a UDP packet to that host and port as it happens. The host can be a name, an IP address or a broadcast address such as `192.168.1.255` |
 | `audio_menu_buffer_ms=64` | Sound buffer in the menus, which stops gaps in the menu music (default 64 ms; 0 uses the race buffer) |
 | `audio_buffer_ms=40` | Sound buffer in races, if sounds stutter there (default about 30 ms; longer means sounds play slightly later) |
+| `wheel_log=1` | Steering wheel settings: see "Steering wheels" below (`wheel_device`, `wheel_steering`, `wheel_gas`, `wheel_brake`, `wheel_rotation`, `wheel_steering_lock`, `wheel_buttons`, `wheel_spring`, `wheel_damper`, `wheel=off`) |
 | `server_mode=1` | Run this PC as a dedicated LAN server (see below), with `server_min_players`, `server_countdown`, `server_race1`…, `server_order`, `server_web_port` and `server_web_password` |
 
 The environment variables `BLUR_RACE_EVENTS` and `BLUR_RACE_EVENTS_UDP` still work when the matching setting isn't in the file.
+
+## Steering wheels
+
+DirectInput steering wheels (for example Thrustmaster T300 or Moza R9) work as if they were an Xbox pad: steering is the left stick, gas and brake are the triggers, and the wheel's buttons and hat are pad buttons, so the pad's controls in Options apply. Plug the wheel in before starting the game. A pad still works at the same time.
+
+- **Steering:** set `wheel_rotation` to the rotation set in the wheel's own software (default 900°) and `wheel_steering_lock` to how far you want to turn for full steering (default 360° lock to lock). The game's stick-shaped steering response is undone, so the car follows the wheel's angle.
+- **Pedals:** released is wherever a pedal rests when the game first reads it, so don't press them while the game starts.
+- **Centering:** a spring and damper keep the wheel centred (`wheel_spring`, `wheel_damper`, 0–100). There is no other force feedback yet.
+- **Mapping:** `wheel_steering`, `wheel_gas` and `wheel_brake` take an axis (`X Y Z RX RY RZ S0 S1`; default X, Y and RZ), and `wheel_buttons` lists the pad button for wheel button 1, 2, 3 and so on. `wheel_device` picks the wheel by part of its name when it isn't found on its own, and `wheel_pedals_device` reads pedals that are a separate USB device.
+- **Finding axes and buttons:** with `wheel_log=1`, the game writes `wheel.log` next to `BlurRebuilt.ini`: every controller it finds, then each axis, button and hat as it moves.
+- `wheel=off` ignores wheels.
 
 ## Racing alone on LAN
 
