@@ -5,6 +5,9 @@
 #include "../Misc/NetDefines.h"
 #include <Network/Network.h>
 #include "NetLanDiscovery.h"
+#if defined ( PLATFORM_PC )
+#include <Iphlpapi.h>	// [Blur2PC] the adapters' broadcast addresses
+#endif
 
 #if defined ( RACER_NET_OPTIMIZE_OFF )
 	#pragma optimize( "", off )
@@ -26,6 +29,79 @@
 
 namespace RacerNet
 {
+
+#if defined ( PLATFORM_PC )
+	// [Blur2PC] Not retail: Windows sends a broadcast to 255.255.255.255 out of one network adapter only (the one with
+	// the best route), so on a PC with several adapters (VPN, virtual machine, Wi-Fi and Ethernet) the search could
+	// leave through the wrong one and find no LAN games. Enumerate also sends the request to every adapter's own
+	// subnet broadcast address, which routing sends out of that adapter.
+	static U32 ParseIPv4(const char* pText)
+	{
+		unsigned a = 0, b = 0, c = 0, d = 0;
+		if (sscanf_s(pText, "%u.%u.%u.%u", &a, &b, &c, &d) != 4 || a > 255 || b > 255 || c > 255 || d > 255)
+			return 0;
+		return (a << 24) | (b << 16) | (c << 8) | d;
+	}
+
+	static void SendToEveryAdapter(bdSocket& socket, const void* pData, const U32 size)
+	{
+		ULONG bufferSize = 0;
+		if (GetAdaptersInfo(NULL, &bufferSize) != ERROR_BUFFER_OVERFLOW || bufferSize == 0)
+			return;
+		U8* pBuffer = new U8[bufferSize];
+		PIP_ADAPTER_INFO pAdapter = reinterpret_cast<PIP_ADAPTER_INFO>(pBuffer);
+		if (GetAdaptersInfo(pAdapter, &bufferSize) == ERROR_SUCCESS)
+		{
+			U32 sent[32];
+			U32 sentCount = 0;
+			for (; pAdapter; pAdapter = pAdapter->Next)
+			{
+				for (PIP_ADDR_STRING pIp = &pAdapter->IpAddressList; pIp; pIp = pIp->Next)
+				{
+					const U32 ip = ParseIPv4(pIp->IpAddress.String);
+					const U32 mask = ParseIPv4(pIp->IpMask.String);
+					if (ip == 0 || mask == 0 || mask == 0xffffffff)
+						continue;
+					const U32 broadcast = ip | ~mask;
+					bool already = false;
+					for (U32 i = 0; i < sentCount; i++)
+						already = already || sent[i] == broadcast;
+					if (already || sentCount == 32)
+						continue;
+					sent[sentCount++] = broadcast;
+
+					char text[16];
+					sprintf_s(text, "%u.%u.%u.%u", (broadcast >> 24) & 0xff, (broadcast >> 16) & 0xff, (broadcast >> 8) & 0xff, broadcast & 0xff);
+					const bdAddr address(bdInetAddr(text), AMAX_LAN_DISCOVERY_PORT);
+					socket.sendTo(address, pData, size);
+				}
+			}
+		}
+		delete [] pBuffer;
+	}
+
+	// [Blur2PC] Not retail: a host advertises up to BD_MAX_LOCAL_ADDRS (3) of its addresses, in adapter order, so a
+	// host with several adapters may leave out the one on the LAN. The address its reply came from reaches it, so it
+	// goes first in the reply's common address (each local address: 4 address bytes, then 2 port bytes).
+	static void PreferReplyAddress(LanDiscoveryReply& reply, const bdAddr& from)
+	{
+		const U32 entry = BD_ADDR_SIZE;
+		bdUByte8 ip[BD_INET_ADDR_SIZE];
+		bdUInt offset = 0;
+		if (!from.getAddress().serialize(ip, sizeof(ip), 0, offset))
+			return;
+		U8* pLocal = reply.m_HostCommonAddress;
+		for (U32 i = 0; i < BD_MAX_LOCAL_ADDRS; i++)
+			if (memcmp(pLocal + i * entry, ip, sizeof(ip)) == 0)
+				return;	// already advertised
+		// the port is the host's game port, the same for every local address
+		bdUByte8 first[BD_ADDR_SIZE];
+		memcpy(first, pLocal, entry);
+		memcpy(first, ip, sizeof(ip));
+		memmove(pLocal + entry, pLocal, (BD_MAX_LOCAL_ADDRS - 1) * entry);
+		memcpy(pLocal, first, entry);
+	}
+#endif
 
 #ifndef CFG_GOLD
 	Debug::Enum<eNetBuildVersion> NET_PACKET_VERSION("Network.BuildVersionToJoin", eNetBuildVersion_Master, Debug::Persist());
@@ -145,6 +221,9 @@ namespace RacerNet
 		// broadcast this packet..
 		const bdAddr bcAddr(bdInetAddr::Broadcast(), AMAX_LAN_DISCOVERY_PORT);
 		const S32 sendResult = m_Socket.sendTo(bcAddr , &req, sizeof(req));
+#if defined ( PLATFORM_PC )
+		SendToEveryAdapter(m_Socket, &req, sizeof(req));	// [Blur2PC]
+#endif
 
 		m_Enumerating = true;
 		m_EnumerateTimer.Start();
@@ -262,7 +341,23 @@ namespace RacerNet
 								{
 									// woot a reply to our original enumeration request.
 									if (m_pEnumeratedSessions && m_pEnumeratedSessions->Size() != m_pEnumeratedSessions->Capacity())
+									{
+#if defined ( PLATFORM_PC )
+										// [Blur2PC] the request now goes out of every adapter, so a host can
+										// answer more than once: keep one entry per hosted session
+										bool known = false;
+										for (S32 i = 0; i < m_pEnumeratedSessions->Size(); i++)
+											known = known || memcmp(&(*m_pEnumeratedSessions)[i].m_SessionSecurity,
+												&pReply->m_SessionSecurity, sizeof(pReply->m_SessionSecurity)) == 0;
+										if (known)
+											continue;
+										LanDiscoveryReply reply = *pReply;
+										PreferReplyAddress(reply, from);
+										m_pEnumeratedSessions->PushBack(reply);
+#else
 										m_pEnumeratedSessions->PushBack(*pReply);
+#endif
+									}
 								}
 							}
 						}
