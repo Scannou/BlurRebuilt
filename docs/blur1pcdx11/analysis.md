@@ -1093,3 +1093,11 @@ Verification (queued/minimized, private copy of the user's save, _work/t272): th
 ## T275 LAN lobby vehicle keys on x64
 
 Lua 5.1 lua_rawseti takes an int. The multiplayer garage exposed vehicle IDs with lua_pushinteger, giving the same unsigned 32-bit ID a positive Lua key on x64. Scannou's vehicle-key patch uses that representation for all nine vehicle map writes. Tested in the delivered x64 Release on retail data: 37 rank entries above INT_MAX, zero negative keys. LAN search completed and a custom lobby reported IsHost() true. With the incoming saved-car getter returning a missing ID in a disposable profile, car select stored 2898947402 as the fallback, then Escape returned to the lobby.
+
+## LAN discovery on PCs with several network adapters
+
+Found in / Belongs to: base (retail behaviour on Windows). Reported by players: on a client PC with several network adapters (VPN, virtual machine adapters, Wi-Fi and Ethernet), searching for LAN games sometimes finds none; disabling every adapter except the LAN one makes it work.
+
+Cause: `C_LanDiscoveryManager::Enumerate` sends its request to the limited broadcast address 255.255.255.255. Windows sends a limited broadcast out of one adapter only, the one with the best route, so the request can leave through an adapter with no hosts behind it. A second, host-side limit: a host advertises at most `BD_MAX_LOCAL_ADDRS` (3) local addresses in its common address, in `GetAdaptersInfo` order, so a host with several adapters may not advertise its LAN address.
+
+Fix (not retail): `Enumerate` also sends the request to every adapter's subnet broadcast address (address | ~mask, from `GetAdaptersInfo`), which routing sends out of that adapter; the limited broadcast is still sent. A host may now answer once per adapter, so replies are kept once per session (`m_SessionSecurity`). The address a reply came from reaches the host, so the client moves it to the front of the reply's local addresses (serialized as 4 address bytes and 2 port bytes each; the port is the host's game port) when the host did not advertise it.
