@@ -11,9 +11,13 @@
 //   wheel_pedals_device=SR-P      part of the pedals' name when they are a separate USB device
 //   wheel_steering=X wheel_gas=Y wheel_brake=RZ   axes: X Y Z RX RY RZ S0 S1
 //   wheel_rotation=900            the wheel's lock-to-lock rotation as set in its own software, in degrees
-//   wheel_steering_lock=360       lock-to-lock rotation that gives full steering in the game
-//   wheel_buttons=A B X Y RB LB Back Start LS RS   pad button for wheel button 1, 2, ... ("-" for none)
-//   wheel_spring=30 wheel_damper=10                centering spring and damper, 0-100 (force feedback wheels)
+//   wheel_steering_lock=360       lock-to-lock rotation that gives full steering in the game; when smaller than
+//                                 wheel_rotation, force feedback also stops the wheel there (wheel_soft_lock=0: not)
+//   wheel_buttons=A B X Y RB LB Back Start LS RS   pad button for wheel button 1, 2, ... ("-" for none); a word
+//                                 "number:button" sets one button, e.g. "5:Up 24:Back 37:Start". Moza wheels default to
+//                                 1:A 2:B 3:X 4:Y 5:Up 6:Right 7:Down 8:Left 24:Back 37:Start (their d-pad is buttons)
+//   wheel_spring=30 wheel_damper=10                centering spring and damper, 0-100 on a squared scale, so low
+//                                 values stay gentle on strong direct-drive bases (force feedback wheels)
 //   wheel_log=1                   write wheel.log: every controller found, and axes, buttons and hat as they move
 //
 // Steering: the car physics squares its steering input (racingphysics Car::BeginIntegrate, steer * |steer|), which
@@ -47,7 +51,7 @@ namespace Blur2PCWheel
 
 	enum E_Axis { E_Axis_X, E_Axis_Y, E_Axis_Z, E_Axis_RX, E_Axis_RY, E_Axis_RZ, E_Axis_S0, E_Axis_S1, E_Axis_Count };
 	static const char* const kAxisNames[ E_Axis_Count ] = { "X", "Y", "Z", "RX", "RY", "RZ", "S0", "S1" };
-	static const int kMaxButtons = 32;
+	static const int kMaxButtons = 128;	// DIJOYSTATE2
 	static const LONG kRange = 10000;
 
 	inline int ParseAxis( const char* pName, const int fallback )
@@ -98,6 +102,7 @@ namespace Blur2PCWheel
 		LPDIRECTINPUTDEVICE8	mDevice;
 		LPDIRECTINPUTEFFECT		mSpring;
 		LPDIRECTINPUTEFFECT		mDamper;
+		LPDIRECTINPUTEFFECT		mSoftLock;
 		bool					mAcquired;
 		int						mAcquireFails;
 		DIJOYSTATE2				mState;
@@ -153,6 +158,11 @@ namespace Blur2PCWheel
 			float steering = (float)AxisValue( m_Wheel.mState, m_SteeringAxis ) / (float)kRange * m_SteeringScale;
 			steering = steering < -1.0f ? -1.0f : ( steering > 1.0f ? 1.0f : steering );
 			out.mSteering = steering < 0.0f ? -sqrtf( -steering ) : sqrtf( steering );
+			if ( m_Log && fabsf( steering - m_LoggedSteering ) >= 0.1f )
+			{
+				LogF( "steering %.2f (wheel %ld, the car steers %.2f)", out.mSteering, AxisValue( m_Wheel.mState, m_SteeringAxis ), steering );
+				m_LoggedSteering = steering;
+			}
 
 			out.mGas = Pedal( pedals.mState, m_GasAxis, m_GasRest );
 			out.mBrake = Pedal( pedals.mState, m_BrakeAxis, m_BrakeRest );
@@ -180,11 +190,12 @@ namespace Blur2PCWheel
 
 	private:
 		C_Wheel() : m_Settings( false ), m_Off( false ), m_Log( false ), m_EverFound( false ), m_LogLines( 0 ), m_LastSearch( 0 ), m_SteeringScale( 2.5f ),
-			m_SteeringAxis( E_Axis_X ), m_GasAxis( E_Axis_Y ), m_BrakeAxis( E_Axis_RZ ), m_GasRest( 0 ), m_BrakeRest( 0 ), m_Spring( 30 ), m_Damper( 10 )
+			m_SteeringAxis( E_Axis_X ), m_GasAxis( E_Axis_Y ), m_BrakeAxis( E_Axis_RZ ), m_GasRest( 0 ), m_BrakeRest( 0 ), m_Spring( 30.0f ), m_Damper( 10.0f ),
+			m_SoftLockBand( 0 ), m_LoggedSteering( 0.0f )
 		{
 			memset( &m_Wheel, 0, sizeof( m_Wheel ) );
 			memset( &m_Pedals, 0, sizeof( m_Pedals ) );
-			m_WheelName[ 0 ] = m_PedalsName[ 0 ] = '\0';
+			m_WheelName[ 0 ] = m_PedalsName[ 0 ] = m_Buttons[ 0 ] = '\0';
 			for ( int i = 0; i < kMaxButtons; i++ )
 				m_ButtonMap[ i ] = -1;
 		}
@@ -210,17 +221,18 @@ namespace Blur2PCWheel
 			m_SteeringScale = rotation / lock;
 
 			if ( Blur2PCSettings::Read( "wheel_spring", value, sizeof( value ) ) )
-				m_Spring = atoi( value );
+				m_Spring = (float)atof( value );
 			if ( Blur2PCSettings::Read( "wheel_damper", value, sizeof( value ) ) )
-				m_Damper = atoi( value );
+				m_Damper = (float)atof( value );
 
-			char buttons[ 256 ] = "A B X Y RB LB Back Start LS RS";
+			// the soft lock: a stiff spring outside the in-game lock (DICONDITION dead band, in axis units)
+			const bool softLock = !( Blur2PCSettings::Read( "wheel_soft_lock", value, sizeof( value ) ) && atoi( value ) == 0 );
+			if ( softLock && lock < rotation - 1.0f )
+				m_SoftLockBand = (LONG)( (float)DI_FFNOMINALMAX * lock / rotation );
+
+			// buttons: mapped once the wheel is found, as Moza wheels get their own default
 			if ( Blur2PCSettings::Read( "wheel_buttons", value, sizeof( value ) ) )
-				strncpy_s( buttons, value, _TRUNCATE );
-			int index = 0;
-			char* pContext = NULL;
-			for ( char* pWord = strtok_s( buttons, " ,", &pContext ); pWord && index < kMaxButtons; pWord = strtok_s( NULL, " ,", &pContext ) )
-				m_ButtonMap[ index++ ] = ParsePadButton( pWord );
+				strncpy_s( m_Buttons, value, _TRUNCATE );
 
 			if ( m_Log )
 			{
@@ -230,8 +242,9 @@ namespace Blur2PCWheel
 				FILE* pFile = NULL;
 				if ( fopen_s( &pFile, path, "w" ) == 0 && pFile )
 					fclose( pFile );
-				LogF( "steering %s, gas %s, brake %s; wheel rotation %.0f, full steering at %.0f lock to lock",
-					kAxisNames[ m_SteeringAxis ], kAxisNames[ m_GasAxis ], kAxisNames[ m_BrakeAxis ], rotation, lock );
+				LogF( "steering %s, gas %s, brake %s; wheel rotation %.0f, full steering at %.0f lock to lock%s",
+					kAxisNames[ m_SteeringAxis ], kAxisNames[ m_GasAxis ], kAxisNames[ m_BrakeAxis ], rotation, lock,
+					m_SoftLockBand ? ", soft lock there" : "" );
 			}
 		}
 
@@ -314,10 +327,40 @@ namespace Blur2PCWheel
 			if ( !Open( pManager, context.mWheelGuid, context.mWheelFound, m_Wheel ) )
 				return;
 			LogF( "using wheel \"%s\"", context.mWheelFound );
+			MapButtons( context.mWheelFound );
 			if ( context.mHavePedals && Open( pManager, context.mPedalsGuid, context.mPedalsFound, m_Pedals ) )
 				LogF( "using pedals \"%s\"", context.mPedalsFound );
 			else if ( m_PedalsName[ 0 ] )
 				LogF( "pedals \"%s\" not found, reading the pedals from the wheel", m_PedalsName );
+		}
+
+		// wheel_buttons words: positional ("A" for the next button) or "number:button"
+		void MapButtons( const char* pWheelName )
+		{
+			for ( int i = 0; i < kMaxButtons; i++ )
+				m_ButtonMap[ i ] = -1;
+			char buttons[ 512 ];
+			if ( m_Buttons[ 0 ] )
+				strncpy_s( buttons, m_Buttons, _TRUNCATE );
+			else if ( NameMatches( pWheelName, "moza" ) )
+				strcpy_s( buttons, "1:A 2:B 3:X 4:Y 5:Up 6:Right 7:Down 8:Left 24:Back 37:Start" );	// reported for an R9
+			else
+				strcpy_s( buttons, "A B X Y RB LB Back Start LS RS" );
+			int index = 0;
+			char* pContext = NULL;
+			for ( char* pWord = strtok_s( buttons, " ,", &pContext ); pWord; pWord = strtok_s( NULL, " ,", &pContext ) )
+			{
+				if ( char* pColon = strchr( pWord, ':' ) )
+				{
+					*pColon = '\0';
+					index = atoi( pWord ) - 1;
+					pWord = pColon + 1;
+				}
+				if ( index >= 0 && index < kMaxButtons )
+					m_ButtonMap[ index ] = ParsePadButton( pWord );
+				index++;
+			}
+			LogF( "buttons: %s", m_Buttons[ 0 ] ? m_Buttons : buttons );
 		}
 
 		static BOOL CALLBACK SetAxisRange( LPCDIDEVICEOBJECTINSTANCE pObject, LPVOID pParam )
@@ -367,9 +410,11 @@ namespace Blur2PCWheel
 			autoCenter.dwData = DIPROPAUTOCENTER_OFF;
 			device.mDevice->SetProperty( DIPROP_AUTOCENTER, &autoCenter.diph );
 
-			device.mSpring = CreateCondition( device, GUID_Spring, m_Spring );
-			device.mDamper = CreateCondition( device, GUID_Damper, m_Damper );
-			if ( !device.mSpring && !device.mDamper )
+			device.mSpring = CreateCondition( device, GUID_Spring, m_Spring, 0 );
+			device.mDamper = CreateCondition( device, GUID_Damper, m_Damper, 0 );
+			if ( m_SoftLockBand )
+				device.mSoftLock = CreateCondition( device, GUID_Spring, 100.0f, m_SoftLockBand );
+			if ( !device.mSpring && !device.mDamper && !device.mSoftLock )
 			{
 				// no condition effects: the device's own centering spring
 				autoCenter.dwData = DIPROPAUTOCENTER_ON;
@@ -377,18 +422,24 @@ namespace Blur2PCWheel
 				LogF( "no spring effect on \"%s\", using its own centering", device.mName );
 			}
 			else
-				LogF( "centering on \"%s\": spring %d%%, damper %d%%", device.mName, m_Spring, m_Damper );
+				LogF( "centering on \"%s\": spring %.1f, damper %.1f%s", device.mName, m_Spring, m_Damper,
+					m_SoftLockBand ? ( device.mSoftLock ? ", soft lock" : ", no soft lock (effect refused)" ) : "" );
 		}
 
-		LPDIRECTINPUTEFFECT CreateCondition( Device& device, REFGUID effectGuid, int percent )
+		// percent 0-100 on a squared scale: 10 gives 1% of the device's force, 30 gives 9%
+		LPDIRECTINPUTEFFECT CreateCondition( Device& device, REFGUID effectGuid, float percent, const LONG deadBand )
 		{
-			if ( percent <= 0 )
+			if ( percent <= 0.0f )
 				return NULL;
-			const LONG coefficient = ( percent > 100 ? 100 : percent ) * DI_FFNOMINALMAX / 100;
+			const float fraction = ( percent > 100.0f ? 100.0f : percent ) / 100.0f;
+			LONG coefficient = (LONG)( fraction * fraction * (float)DI_FFNOMINALMAX );
+			if ( coefficient < 1 )
+				coefficient = 1;
 			DICONDITION condition;
 			memset( &condition, 0, sizeof( condition ) );
 			condition.lPositiveCoefficient = coefficient;
 			condition.lNegativeCoefficient = coefficient;
+			condition.lDeadBand = deadBand > DI_FFNOMINALMAX ? DI_FFNOMINALMAX : deadBand;
 			condition.dwPositiveSaturation = DI_FFNOMINALMAX;
 			condition.dwNegativeSaturation = DI_FFNOMINALMAX;
 			DWORD axes[ 1 ] = { DIJOFS_X };
@@ -429,12 +480,13 @@ namespace Blur2PCWheel
 				device.mAcquired = true;
 				if ( &device == &m_Wheel )
 				{
-					if ( !device.mSpring && !device.mDamper )
+					if ( !device.mSpring && !device.mDamper && !device.mSoftLock )
 						StartCentering( device );
 					else
 					{
 						if ( device.mSpring ) device.mSpring->Start( 1, 0 );
 						if ( device.mDamper ) device.mDamper->Start( 1, 0 );
+						if ( device.mSoftLock ) device.mSoftLock->Start( 1, 0 );
 					}
 				}
 			}
@@ -460,6 +512,7 @@ namespace Blur2PCWheel
 		{
 			if ( device.mSpring ) device.mSpring->Release();
 			if ( device.mDamper ) device.mDamper->Release();
+			if ( device.mSoftLock ) device.mSoftLock->Release();
 			if ( device.mDevice )
 			{
 				device.mDevice->Unacquire();
@@ -530,8 +583,11 @@ namespace Blur2PCWheel
 		int		m_BrakeAxis;
 		LONG	m_GasRest;
 		LONG	m_BrakeRest;
-		int		m_Spring;
-		int		m_Damper;
+		float	m_Spring;
+		float	m_Damper;
+		LONG	m_SoftLockBand;
+		float	m_LoggedSteering;
+		char	m_Buttons[ 512 ];
 		int		m_ButtonMap[ kMaxButtons ];
 		Device	m_Wheel;
 		Device	m_Pedals;
