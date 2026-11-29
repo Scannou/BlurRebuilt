@@ -15,7 +15,7 @@
 //                                 wheel_rotation, force feedback also stops the wheel there (wheel_soft_lock=0: not)
 //   wheel_buttons=A B X Y RB LB Back Start LS RS   pad button for wheel button 1, 2, ... ("-" for none); a word
 //                                 "number:button" sets one button, e.g. "5:Up 24:Back 37:Start". Moza wheels default to
-//                                 1:A 2:B 3:X 4:Y 5:Up 6:Right 7:Down 8:Left 24:Back 37:Start (their d-pad is buttons)
+//                                 1:A 2:B 3:Y 4:X 5:Up 6:Right 7:Down 8:Left 13:LB 14:RB 24:Back 37:Start (their d-pad is buttons)
 //   wheel_spring=30 wheel_damper=10                centering spring and damper, 0-100 on a squared scale, so low
 //                                 values stay gentle on strong direct-drive bases (force feedback wheels)
 //   wheel_log=1                   write wheel.log: every controller found, and axes, buttons and hat as they move
@@ -343,7 +343,7 @@ namespace Blur2PCWheel
 			if ( m_Buttons[ 0 ] )
 				strncpy_s( buttons, m_Buttons, _TRUNCATE );
 			else if ( NameMatches( pWheelName, "moza" ) )
-				strcpy_s( buttons, "1:A 2:B 3:X 4:Y 5:Up 6:Right 7:Down 8:Left 24:Back 37:Start" );	// reported for an R9
+				strcpy_s( buttons, "1:A 2:B 3:Y 4:X 5:Up 6:Right 7:Down 8:Left 13:LB 14:RB 24:Back 37:Start" );	// MOZA ES wheel, from MOZA's button numbering guide
 			else
 				strcpy_s( buttons, "A B X Y RB LB Back Start LS RS" );
 			int index = 0;

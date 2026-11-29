@@ -94,7 +94,7 @@ static void WriteBlurRebuiltSettingsTemplate( const char* pPath )
 			";wheel_soft_lock=0\n"
 			"; Pad button for wheel button 1, 2, 3...: A B X Y LB RB LT RT LS RS Back Start Up Down Left Right, or -;\n"
 			"; number:button sets one button\n"
-			";wheel_buttons=1:A 2:B 3:X 4:Y 5:Up 6:Right 7:Down 8:Left 24:Back 37:Start\n"
+			";wheel_buttons=1:A 2:B 3:Y 4:X 5:Up 6:Right 7:Down 8:Left 13:LB 14:RB 24:Back 37:Start\n"
 			"; Centering spring and damper, 0-100 on a squared scale (10 = 1% of the wheel's force, 30 = 9%)\n"
 			";wheel_spring=30\n"
 			";wheel_damper=10\n"
