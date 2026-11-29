@@ -15,14 +15,18 @@
 //                                 wheel_rotation, force feedback also stops the wheel there (wheel_soft_lock=0: not)
 //   wheel_buttons=A B X Y RB LB Back Start LS RS   pad button for wheel button 1, 2, ... ("-" for none); a word
 //                                 "number:button" sets one button, e.g. "5:Up 24:Back 37:Start". Moza wheels default to
-//                                 1:A 2:B 3:Y 4:X 5:Up 6:Right 7:Down 8:Left 13:LB 14:RB 24:Back 37:Start (their d-pad is buttons)
+//                                 1:A 2:B 3:X 4:Y 5:Up 6:Right 7:Down 8:Left 13:LB 14:RB 24:Back 37:Start (their d-pad is buttons)
+//   wheel_deadzone=0              steering dead zone, percent of full steering (default none)
+//   wheel_linearity=1             steering response: the car gets input ^ this; below 1 reacts more around the centre
 //   wheel_spring=30 wheel_damper=10                centering spring and damper, 0-100 on a squared scale, so low
 //                                 values stay gentle on strong direct-drive bases (force feedback wheels)
 //   wheel_log=1                   write wheel.log: every controller found, and axes, buttons and hat as they move
 //
 // Steering: the car physics squares its steering input (racingphysics Car::BeginIntegrate, steer * |steer|), which
-// suits a thumbstick. The wheel's value is given as the square root, so the car's steering follows the wheel's
-// angle. Pedals calibrate themselves: the end of the axis a pedal rests at when first read counts as released.
+// suits a thumbstick. The wheel's value is given as the square root, so the car's steering input follows the wheel's
+// angle. The car then turns its wheels toward that input through a spring torque against resistance and speed-
+// dependent limits (Car steering spring, CalculateSteerLimits), so small inputs move the car little; wheel_linearity
+// below 1 makes the centre quicker. Pedals calibrate themselves: the end of the axis a pedal rests at when first read counts as released.
 
 #ifndef INPUT_WHEELPC_H
 #define INPUT_WHEELPC_H
@@ -154,13 +158,19 @@ namespace Blur2PCWheel
 			if ( !m_Wheel.mDevice )
 				return false;	// unplugged while polling
 
-			// steering: the wheel's angle over the in-game lock, then the square root (see the top of this file)
+			// steering: the wheel's angle over the in-game lock, the dead zone and response curve, then the square root
+			// (see the top of this file), so the car gets |steering| ^ linearity
 			float steering = (float)AxisValue( m_Wheel.mState, m_SteeringAxis ) / (float)kRange * m_SteeringScale;
 			steering = steering < -1.0f ? -1.0f : ( steering > 1.0f ? 1.0f : steering );
+			float amount = fabsf( steering );
+			amount = amount <= m_DeadZone ? 0.0f : ( amount - m_DeadZone ) / ( 1.0f - m_DeadZone );
+			if ( m_Linearity != 1.0f && amount > 0.0f )
+				amount = powf( amount, m_Linearity );
+			steering = steering < 0.0f ? -amount : amount;
 			out.mSteering = steering < 0.0f ? -sqrtf( -steering ) : sqrtf( steering );
 			if ( m_Log && fabsf( steering - m_LoggedSteering ) >= 0.1f )
 			{
-				LogF( "steering %.2f (wheel %ld, the car steers %.2f)", out.mSteering, AxisValue( m_Wheel.mState, m_SteeringAxis ), steering );
+				LogF( "wheel %ld: the car steers %.2f", AxisValue( m_Wheel.mState, m_SteeringAxis ), steering );
 				m_LoggedSteering = steering;
 			}
 
@@ -191,7 +201,7 @@ namespace Blur2PCWheel
 	private:
 		C_Wheel() : m_Settings( false ), m_Off( false ), m_Log( false ), m_EverFound( false ), m_LogLines( 0 ), m_LastSearch( 0 ), m_SteeringScale( 2.5f ),
 			m_SteeringAxis( E_Axis_X ), m_GasAxis( E_Axis_Y ), m_BrakeAxis( E_Axis_RZ ), m_GasRest( 0 ), m_BrakeRest( 0 ), m_Spring( 30.0f ), m_Damper( 10.0f ),
-			m_SoftLockBand( 0 ), m_LoggedSteering( 0.0f )
+			m_SoftLockBand( 0 ), m_LoggedSteering( 0.0f ), m_DeadZone( 0.0f ), m_Linearity( 1.0f )
 		{
 			memset( &m_Wheel, 0, sizeof( m_Wheel ) );
 			memset( &m_Pedals, 0, sizeof( m_Pedals ) );
@@ -219,6 +229,17 @@ namespace Blur2PCWheel
 			if ( rotation < 90.0f ) rotation = 900.0f;
 			if ( lock < 30.0f ) lock = 360.0f;
 			m_SteeringScale = rotation / lock;
+
+			// percent of the in-game steering range, and the response curve's exponent (1 straight, below 1 quicker
+			// around the centre)
+			if ( Blur2PCSettings::Read( "wheel_deadzone", value, sizeof( value ) ) )
+				m_DeadZone = (float)atof( value ) / 100.0f;
+			if ( m_DeadZone < 0.0f || m_DeadZone > 0.5f )
+				m_DeadZone = 0.0f;
+			if ( Blur2PCSettings::Read( "wheel_linearity", value, sizeof( value ) ) )
+				m_Linearity = (float)atof( value );
+			if ( m_Linearity < 0.2f || m_Linearity > 5.0f )
+				m_Linearity = 1.0f;
 
 			if ( Blur2PCSettings::Read( "wheel_spring", value, sizeof( value ) ) )
 				m_Spring = (float)atof( value );
@@ -343,7 +364,7 @@ namespace Blur2PCWheel
 			if ( m_Buttons[ 0 ] )
 				strncpy_s( buttons, m_Buttons, _TRUNCATE );
 			else if ( NameMatches( pWheelName, "moza" ) )
-				strcpy_s( buttons, "1:A 2:B 3:Y 4:X 5:Up 6:Right 7:Down 8:Left 13:LB 14:RB 24:Back 37:Start" );	// MOZA ES wheel, from MOZA's button numbering guide
+				strcpy_s( buttons, "1:A 2:B 3:X 4:Y 5:Up 6:Right 7:Down 8:Left 13:LB 14:RB 24:Back 37:Start" );	// MOZA ES wheel: MOZA's guide; X and Y as an R9 test found them
 			else
 				strcpy_s( buttons, "A B X Y RB LB Back Start LS RS" );
 			int index = 0;
@@ -587,6 +608,8 @@ namespace Blur2PCWheel
 		float	m_Damper;
 		LONG	m_SoftLockBand;
 		float	m_LoggedSteering;
+		float	m_DeadZone;
+		float	m_Linearity;
 		char	m_Buttons[ 512 ];
 		int		m_ButtonMap[ kMaxButtons ];
 		Device	m_Wheel;
