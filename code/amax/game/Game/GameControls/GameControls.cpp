@@ -6,6 +6,9 @@
 
 #if defined(PLATFORM_PC)
 #include <Input/Pad360.h>
+#if defined(PLATFORM_PC)
+#include <Input/WheelActions.h>	// [Blur2PC] game actions on steering wheels
+#endif
 #endif
 
 #if defined(PLATFORM_PS3)
@@ -233,6 +236,21 @@ static const C_KeyLayoutPadOrAxis kKeyLayoutPadOrAxis[] =
 #undef ON_KEYBOARD
 #undef NOWHERE
 
+#if defined(PLATFORM_PC)
+// [Blur2PC] Not retail: the game button of each steering wheel action (Input::Blur2PCWheelActions, wheel_actions)
+static const S32 kWheelActionButtons[ Input::Blur2PCWheelActions::E_Action_Count ] =
+{
+	E_Button_Handbrake,				// Handbrake
+	E_Button_ChangeView,			// ChangeView
+	E_Button_UsePickup,				// Fire
+	E_Button_UsePickupForward,		// FireForward
+	E_Button_UsePickupBackward,		// FireBackward
+	E_Button_DiscardPickup,			// Discard
+	E_Button_SwitchPickup,			// SwitchPowerup
+	E_Button_RearView,				// RearView
+};
+#endif
+
 static C_ButtonInput* CreatePadButtonFallback( C_Device* pPad, S32 button )
 {
 	// retail: the photo buttons keep their pad triggers and thumb buttons when the configuration maps none
@@ -289,6 +307,11 @@ void SetupAmaxUserControlsPC( C_GameInput* pGameInput, C_Device* pPad, C_Device*
 			if (pPadInput)
 				pCombiner->AddButtonInput(pPadInput);
 		}
+
+		// [Blur2PC] steering wheel actions, whatever the pad configuration (input/WheelActions.h)
+		for (S32 action = 0; action < Input::Blur2PCWheelActions::E_Action_Count; action++)
+			if (kWheelActionButtons[action] == row.m_Button)
+				pCombiner->AddButtonInput(new Input::Blur2PCWheelActions::C_ButtonInputFromWheelAction(action));
 
 		pGameInput->SetButtonInput(row.m_Button, pCombiner);
 	}
