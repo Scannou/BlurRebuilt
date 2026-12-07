@@ -36,7 +36,7 @@
 //   Moza (ES wheel; MOZA's button numbering guide, X and Y as an R9 test found them): pedals Y and RZ, buttons
 //     1:A 2:B 3:X 4:Y 5:Up 6:Right 7:Down 8:Left 13:LB 14:RB 24:Back 37:Start
 //   Thrustmaster T300 (tested with T3PA pedals): rotation 1080, gas S0, brake Y, clutch RZ as handbrake, actions
-//     10:FireForward 9:FireBackward 5:SwitchPowerup 7:ChangeView as a T300 owner set them
+//     10:FireForward 9:FireBackward 5:SwitchPowerup 7:ChangeView 8:Discard as a T300 owner set them
 
 #ifndef INPUT_WHEELPC_H
 #define INPUT_WHEELPC_H
@@ -398,7 +398,7 @@ namespace Blur2PCWheel
 				rotation = 1080.0f;	// the T300's default rotation
 				gas = E_Axis_S0;
 				brake = E_Axis_Y;
-				pActions = "RZ:Handbrake 10:FireForward 9:FireBackward 5:SwitchPowerup 7:ChangeView";
+				pActions = "RZ:Handbrake 10:FireForward 9:FireBackward 5:SwitchPowerup 7:ChangeView 8:Discard";
 			}
 
 			m_SteeringAxis = m_UserSteeringAxis >= 0 ? m_UserSteeringAxis : E_Axis_X;
